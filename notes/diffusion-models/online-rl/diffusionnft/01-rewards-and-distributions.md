@@ -14,7 +14,7 @@ DiffusionNFT 要解决的问题是：**奖励模型只给最终生成结果一�
 
 ```math
 \bar R=\frac1K\sum_{i=1}^K R_i,\qquad
-A_i=\operatorname{clip}\!\left(\frac{R_i-\bar R}{Z_c},-1,1\right),\qquad
+A_i=\mathrm{clip}\left(\frac{R_i-\bar R}{Z_c},-1,1\right),\qquad
 r_i=\frac{1+A_i}{2}.
 ```
 
@@ -26,7 +26,7 @@ r_i=\frac{1+A_i}{2}.
 | $A_i\in[-1,1]$ | 带符号的相对优势 | 决定样本速度残差以什么符号、多大权重进入监督 |
 | $r_i\in[0,1]$ | 正分支权重 | 正分支用 $r_i$，负分支用 $1-r_i$ |
 
-$Z_c>0$ 是缩放因子，论文给出的一种选择是全局奖励标准差。一个样本恰好达到组均值时，$A_i=0,\ r_i=0.5$。这一轮训练只需保存 $(c,x_0^{(i)},r_i)$，后面会对终点重新加噪。[论文 PDF](https://openreview.net/pdf/691a46df56cb17e89683ecf8cadc325bb8c7006b.pdf)
+$Z_c>0$ 是缩放因子，论文给出的一种选择是全局奖励标准差。一个样本恰好达到组均值时， $A_i=0$， $r_i=0.5$。这一轮训练只需保存 $(c,x_0^{(i)},r_i)$，后面会对终点重新加噪。[论文 PDF](https://openreview.net/pdf/691a46df56cb17e89683ecf8cadc325bb8c7006b.pdf)
 
 ## 第二步　用 $r$ 和 $1-r$ 定义正、负样本分布
 
@@ -47,7 +47,7 @@ p_-(x_0\mid c)=\frac{1-r(x_0,c)}{1-\mu}\,p_{\mathrm{old}}(x_0\mid c).
 ```math
 \mathbb E_{p_+}[r\mid c]
 =\frac{\mathbb E_{\mathrm{old}}[r^2\mid c]}{\mu}
-=\mu+\frac{\operatorname{Var}_{\mathrm{old}}(r\mid c)}{\mu}.
+=\mu+\frac{\mathrm{Var}_{\mathrm{old}}(r\mid c)}{\mu}.
 ```
 
 只要同一 prompt 下的 $r$ 有变化，正分布的平均 $r$ 就高于旧分布。**这给了我们第一个明确目标：提高模型生成高分样本的概率。** 实现时保留软权重即可，每条样本可以同时对两个分支作贡献。[论文 PDF](https://openreview.net/pdf/691a46df56cb17e89683ecf8cadc325bb8c7006b.pdf)

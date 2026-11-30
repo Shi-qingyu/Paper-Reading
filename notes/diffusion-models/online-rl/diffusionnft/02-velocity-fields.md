@@ -76,7 +76,7 @@ v_{\mathrm{old}}=\alpha v_+ +(1-\alpha)v_-.
 \end{aligned}
 ```
 
-当 $v_+\ne v_-$ 时，两者都是 $v_+-v_-$ 的正倍数。**因此，$v_+-v_{\mathrm{old}}$ 和 $v_{\mathrm{old}}-v_-$ 都可以作为优化方向。它们的长度可能不同，但方向相同。** 这正是 NFT 能同时利用正、负反馈的依据。[论文 PDF](https://openreview.net/pdf/691a46df56cb17e89683ecf8cadc325bb8c7006b.pdf)
+当 $v_+\ne v_-$ 时，两者都是 $v_+-v_-$ 的正倍数。**因此， $v_+-v_{\mathrm{old}}$ 和 $v_{\mathrm{old}}-v_-$ 都可以作为优化方向。它们的长度可能不同，但方向相同。** 这正是 NFT 能同时利用正、负反馈的依据。[论文 PDF](https://openreview.net/pdf/691a46df56cb17e89683ecf8cadc325bb8c7006b.pdf)
 
 ## 第五步　定义共同的优化方向 $\Delta$
 
@@ -105,7 +105,7 @@ v_{\mathrm{old}}=\alpha v_+ +(1-\alpha)v_-.
 }
 ```
 
-到这里，已经回答了**理论上希望旧模型往哪里改**。接下来的困难是，训练时能观测到一条样本的奖励和速度标签，却无法直接读出这个状态的 $v_+$、$v_-$ 或 $\Delta(s)$。[论文 PDF](https://openreview.net/pdf/691a46df56cb17e89683ecf8cadc325bb8c7006b.pdf)
+到这里，已经回答了**理论上希望旧模型往哪里改**。接下来的困难是，训练时能观测到一条样本的奖励和速度标签，却无法直接读出这个状态的 $v_+$、 $v_-$ 或 $\Delta(s)$。[论文 PDF](https://openreview.net/pdf/691a46df56cb17e89683ecf8cadc325bb8c7006b.pdf)
 
 ---
 
