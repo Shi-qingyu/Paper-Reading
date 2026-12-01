@@ -14,10 +14,9 @@
 
 ### Flow-GRPO
 
-提示词要求画四个杯子，奖励函数只给最终图像打分。Flow-GRPO 怎样用这个分数，改变生成过程中每一步去噪的概率？三篇笔记从一次组内评分出发，推导随机采样器和策略更新，再解释训练用 10 步、推理用 40 步的原因。[论文（NeurIPS 2025，v5）](https://arxiv.org/abs/2505.05470v5) · [作者代码](https://github.com/yifan123/flow_grpo)
+提示词要求画四个杯子，奖励函数只给最终图像打分。Flow-GRPO 怎样用这个分数，改变每一步去噪的概率？笔记先解释 ODE 遇到的密度比问题，再构造 SDE，从单步高斯推导完整的 GRPO loss，最后用伪代码走完一轮采样、评分和更新。[论文网页版（NeurIPS 2025，v5）](https://arxiv.org/html/2505.05470v5) · [作者代码](https://github.com/yifan123/flow_grpo)
 
 | 步骤 | 阅读笔记 | 核心问题 |
 | --- | --- | --- |
-| 1–2 | [去噪轨迹与终点奖励](notes/diffusion-models/online-rl/FlowGRPO/01-trajectories-and-rewards.md) | 为什么只有终点评分，每一步去噪仍能收到学习信号？ |
-| 3–4 | [从速度场到随机策略](notes/diffusion-models/online-rl/FlowGRPO/02-stochastic-policy.md) | 怎样在保持各时刻边缘分布的同时引入探索，并算出单步动作的密度比？ |
-| 5–7 | [策略更新与少步采样](notes/diffusion-models/online-rl/FlowGRPO/03-policy-update-and-sampling.md) | 优势如何改变速度预测？参考模型和训练时的少步采样各起什么作用？ |
+| 1–3 | [去噪轨迹与 GRPO 损失](notes/diffusion-models/online-rl/FlowGRPO/01-trajectories-and-rewards.md) | 为什么要从 ODE 换成 SDE？怎样用终点优势、单步密度比和参考策略的 KL 算出 GRPO 损失？ |
+| 4 | [策略更新与少步采样](notes/diffusion-models/online-rl/FlowGRPO/03-policy-update-and-sampling.md) | 按伪代码走一轮训练，哪些量在采样时缓存，哪些量在更新时重算并求导？ |

@@ -1,74 +1,96 @@
 # Flow-GRPO · 策略更新与少步采样
 
-## 第五步　用组内优势更新每一步的动作概率
+## 第四步　按伪代码完成一轮在线训练
 
-**目标**　让高分轨迹中采到的动作更容易重现，让低分轨迹中的动作更少出现，并控制一次更新能从旧数据上获得的收益。
+**目标**　把第三步得到的 loss 落到一次参数更新上。沿着同一个已采动作，看清旧对数密度何时保存、当前对数密度何时重算、梯度何时进入速度网络。
 
-**思路**　第一篇算出了每条轨迹的优势 $A_i$，第二篇算出了每一步动作的新旧策略密度比。把二者相乘，优势的符号就决定了训练要把密度比往哪个方向推。
+**思路**　先关闭梯度，生成轨迹、保存转移并给终图打分。再固定这批轨迹，用当前策略给已采动作打分，逐步反传。采样时使用的模型就是本轮 old，冻结的预训练模型 ref 只用于 KL。
 
-**怎么做**　对旧策略采到的第 $i$ 条轨迹、第 $k$ 步，固定状态 $s_{i,k}$ 和动作 $a_{i,k}$，按论文式 (5) 写出密度比 $\rho_{i,k}$ 以及要最大化的单步目标
+**怎么做**　下面的伪代码按论文的组内优势、联合高斯对数密度和闭式 KL 计算。每个提示词生成 $G$ 条轨迹，每条采满 $T$ 步，然后取生成顺序中的前 $M$ 步训练。设 $M=T$ 就遍历论文式 (5) 的所有时间步。`sum_latent` 只对单个潜变量的坐标求和，保留批次维。[论文式 (4)–(5)](https://arxiv.org/html/2505.05470v5#S4.E4)
 
-```math
-\begin{aligned}
-\rho_{i,k}(\theta)
-&=\exp\!\left(\log\pi_\theta(a_{i,k}\mid s_{i,k})
-             -\log\pi_{\mathrm{old}}(a_{i,k}\mid s_{i,k})\right),\\
-L_{i,k}^{\mathrm{clip}}
-&=\min\!\left(\rho_{i,k} A_i,\;
-  \mathrm{clip}(\rho_{i,k},1-\varepsilon,1+\varepsilon)A_i\right).
-\end{aligned}
+```python
+model = pretrained_model_with_trainable_lora()
+optimizer = AdamW(model.trainable_parameters(), lr=lr)
+ref = frozen_base_without_adapter(model)          # 共享冻结基座，关闭 LoRA
+grid = denoising_time_pairs(T)                    # T 对 (t, t_next)，从 1 走到 0
+
+def step_gaussian(net, state, t_next):
+    c, t, x = state
+    dt = t_next - t                               # 去噪时 dt < 0
+    sigma = noise_schedule(t)                     # 与采样时使用同一噪声日程
+    v = net(x, t, c)                              # 一次前向得到速度
+    drift = v + sigma**2 / (2*t) * (x + (1-t)*v)
+    return x + dt*drift, sigma**2 * abs(dt)        # 均值 mu，每个坐标的方差 q
+
+def logp(y, mu, q):
+    return -0.5 * sum_latent((y-mu)**2 / q + log(2*pi*q))
+
+for prompts in prompt_batches:
+    buffer = []
+    with no_grad():                               # 采样期间 model 的参数固定
+        for c in prompts:
+            paths, scores = [], []
+            for i in range(G):
+                x, path = sample_initial_noise(), []
+                for t, t_next in grid:
+                    s = (c, t, x)
+                    mu_old, q = step_gaussian(model, s, t_next)
+                    y = mu_old + sqrt(q) * randn_like(x)
+                    path.append((s, y, logp(y, mu_old, q)))
+                    x = y                         # 把已采动作传给下一步
+                paths.append(path)
+                scores.append(reward(decode(x), c))
+
+            R = tensor(scores)
+            sd = population_std(R)
+            A = (R - mean(R)) / sd if sd > 0 else zeros_like(R)
+            buffer.extend(zip(paths, A))          # 每条轨迹配一个终点优势
+
+    for paths, A in shuffled_batches(buffer):     # A 的每一项对应一条轨迹
+        optimizer.zero_grad()
+        for j in range(M):
+            t_next = grid[j][1]
+            s, y, logp_old = batch_transitions([path[j] for path in paths])  # 只读缓存
+            mu, q = step_gaussian(model, s, t_next)
+            ratio = exp(logp(y, mu, q) - logp_old)
+            gain = minimum(ratio*A, clip(ratio, 1-eps, 1+eps)*A)
+            loss = -gain
+            if beta > 0:
+                with no_grad():
+                    mu_ref, _ = step_gaussian(ref, s, t_next)
+                kl = sum_latent((mu-mu_ref)**2) / (2*q)
+                loss = loss + beta*kl
+            (mean(loss) / M).backward()           # 本步对轨迹取平均，再跨 M 步累积
+        optimizer.step()
 ```
 
-$\varepsilon$ 是裁剪宽度。回到“四个杯子”，对画出四个的候选， $A_i>0$，提高旧动作的密度会增加目标值，直到 $\rho_{i,k}$ 达到 $1+\varepsilon$。对只画出两个的候选， $A_i<0$，降低旧动作的密度会增加目标值，直到 $\rho_{i,k}$ 降到 $1-\varepsilon$。继续沿各自有利的方向移动，这一项的收益就不再增加。其他样本和损失项仍能推动参数，实际密度比可以越过阈值。[论文式 (5)](2505.05470v5.pdf#page=4)
+每条轨迹沿同一时间网格采样，所以一个批次的第 `j` 步共享标量 `t`、`t_next` 和方差 `q`。`noise_schedule` 在 $0<t<1$ 时取 $\sigma_t=a\sqrt{t/(1-t)}$，在 $t=1$ 时按作者的实现用第二个网格时刻计算分母，保持起始步噪声有限。作者的 SD3 代码将对数密度和 KL 中的均值差平方沿潜变量坐标取平均，伪代码用论文的坐标求和约定。新旧对数密度始终使用相同的约定。[采样器与对数密度](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/flow_grpo/diffusers_patch/sd3_sde_with_logprob.py#L36-L73) · [作者的训练循环](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/scripts/train_sd3.py#L844-L903)
 
-**这个标量怎样改变速度向量？** 固定一步的动作 $y$ 和方差 $q_t$，单步高斯给出
+### 哪些去噪步计算梯度？
 
-```math
-\nabla_{\mu_\theta}\log\pi_\theta(y\mid s)
-=\frac{y-\mu_\theta(s)}{q_t}.
-```
+**第一步会用到轨迹起点的纯噪声吗？** 会。更新到 `j=0` 时，取出 rollout 保存的初始纯噪声 $x_1$ 和第一步结束时的潜变量 $y$。当前模型以 $x_1,t=1,c$ 为输入算出高斯均值，再计算 $\log\pi_\theta(y\mid x_1,t=1,c)$，与缓存的旧对数密度相减就得到 log ratio。初始噪声自身的先验密度 $p(x_1)$ 与模型参数无关，单步 ratio 里没有这一项。至于采样第一步时额外抽的高斯噪声，它的作用已经体现在 $y$ 里，更新时直接复用这个 $y$。[轨迹如何保存起点和下一点](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/flow_grpo/diffusers_patch/sd3_pipeline_with_logprob.py#L278-L336) · [更新时如何计算条件密度](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/scripts/train_sd3.py#L175-L207)
 
-在裁剪尚未生效时，奖励项给均值的梯度是上式乘以 $\rho_{i,k}A_i$。正优势把均值往当时采到的 $y$ 拉，负优势把它往相反方向推。均值 $\mu_\theta=x-hb_\theta$ 又由 $v_\theta$ 算出，自动微分就能沿这条关系更新速度网络。**标量给出方向的正负与权重，向量 $y-\mu_\theta$ 来自那一步实际发生的探索。**
+`batch_transitions` 只读缓存的状态、动作和旧对数密度。下一行 `step_gaussian(model, s, t_next)` 才重新做前向，用原来采到的 `y` 计算新密度。即使初次更新前 `ratio` 恰为 1，当前均值仍对模型参数有梯度。整个训练循环复用同一批终图和奖励，下一轮 rollout 才重新生成轨迹。伪代码把一次更新的轨迹放进一个批次，作者用 Accelerate 在去噪步和小批次之间累积梯度。[采样与缓存](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/scripts/train_sd3.py#L618-L662) · [逐步反传](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/scripts/train_sd3.py#L844-L903)
 
-## 第六步　用冻结的参考模型约束漂移，完成一轮在线更新
+**作者公开的 SD3.5-M GenEval 配置**采样 $T=10$ 步，设置 `timestep_fraction = 0.99`。训练脚本取整得到 $M=\lfloor 10\times0.99\rfloor=9$，打乱轨迹的批次顺序，再对每条轨迹按生成顺序遍历前 9 次转移。第 10 步仍要生成终图来获得奖励。这个配置每条轨迹贡献 9 个单步损失，各步累积梯度后才更新权重。[GenEval 配置](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/config/dgx.py#L74-L96) · [时间步顺序](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/scripts/train_sd3.py#L795-L813) · [梯度累积](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/scripts/train_sd3.py#L343-L359)
 
-**目标**　在提高任务奖励的同时，保留预训练模型已有的画质和多样性。
+### 和常规 flow matching 相比，一张图要算几次梯度？
 
-**思路**　旧策略告诉我们“这次更新相对收集数据时改了多少”。随着每一轮重新采样，这个参照也会前移。再保留一份冻结的预训练模型 $\pi_{\mathrm{ref}}$，就可以持续衡量当前策略相对训练起点偏离了多少。
+按一张终图、一次训练遍历来数。常规 flow matching 从训练集取一张图，随机抽一个时刻 $t$ 和一份噪声，直接构造 $x_t$，对速度网络做一次前向和一次反向。Flow-GRPO 的一张终图对应一条轨迹，参与训练的 $M$ 个时刻各有一个 $x_t$，当前速度网络在每个时刻都要重新前向并反向。主要开销来自这 $M$ 份网络计算，梯度可以累积后再做一次优化器更新。[论文式 (1)–(2)](https://arxiv.org/html/2505.05470v5#S3.E1) · [作者的逐步反向传播](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/scripts/train_sd3.py#L844-L903)
 
-**怎么做**　给当前策略和参考策略输入同一状态。二者的单步高斯方差同为 $q_t I$，所以 KL 散度有闭式解，只需多算一次参考均值
+以公开的 GenEval 配置为例，**只算当前模型的更新**，每张终图对应 9 个时间步的前向和反向，常规 FM 对应 1 个。若按论文目标用满 10 步，就是 10 比 1。**算整轮训练**时，还要计入生成轨迹的 10 个无梯度去噪步、终图评分，以及启用 KL 时参考模型在 9 个训练时间步上的无梯度前向。实际耗时取决于批处理方式和各次前向、反向的成本。[GenEval 配置](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/config/dgx.py#L74-L96)
 
-```math
-D_{i,k}
-=D_{\mathrm{KL}}\!\left(\pi_\theta(\cdot\mid s_{i,k})\,\|\,\pi_{\mathrm{ref}}(\cdot\mid s_{i,k})\right)
-=\frac{\|\mu_\theta(s_{i,k})-\mu_{\mathrm{ref}}(s_{i,k})\|^2}{2q_{t_k}}.
-```
+**这里的 batch size 按什么数？** 假设一次更新用 $B=8$ 条轨迹，每条训练 $M=10$ 步，梯度就平均了 $B\times M=80$ 个转移的损失。这 80 个转移只来自 8 张终图，同一轨迹的 10 步共享一个优势，彼此相关。按伪代码逐步反传时，每次前向处理 8 条轨迹在同一时间步的状态，反传后就能释放这一步的网络激活。10 步增加了累计计算量，显存里另外要存整条轨迹的潜变量和旧对数密度。因此，估算一次更新的计算量看 $B\times M$，估算激活显存看同时送进网络的批量。[作者的梯度累积与训练循环](https://github.com/yifan123/flow_grpo/blob/fc412d22e69ef6870eeea0bbff29ba19797df677/scripts/train_sd3.py#L844-L903)
 
-在一个提示词的 $G$ 条轨迹、每条 $T$ 步上，模型最大化
+### 少步采样、KL 与实验结果
 
-```math
-\widehat J(\theta)=\frac{1}{GT}\sum_{i=1}^{G}\sum_{k=1}^{T}
-\left(L_{i,k}^{\mathrm{clip}}-\beta D_{i,k}\right).
-```
+训练图即使杯沿略糊，评分器仍可能看清它画了四个杯子还是两个。只要组内奖励能区分候选，短轨迹仍能提供学习信号。训练得到的速度网络以时间 $t$ 为输入，推理时可以在更细的时间网格上调用它。
 
-$\beta$ 决定偏离参考策略要付出多大代价。 $\beta=0$ 就对应下文去掉 KL 的实验。一轮训练按以下顺序进行。
+论文的 SD3.5-M 实验用 **10 步 SDE** 从初始噪声一直走到图像终点，打分并更新策略。每个提示词取 $G=24$ 个候选。最终评估恢复为 **40 步**，附录 C.7 的出图使用 40 步 ODE。在关闭 KL 的步数消融中，从 40 步减到 10 步，三个任务达到相近最终奖励的训练加速均超过 4 倍。再减到 5 步，部分设置反而收敛得更慢。[论文第 5.3 节](https://arxiv.org/html/2505.05470v5#S5.SS3) · [附录 B.3](https://arxiv.org/html/2505.05470v5#A2.SS3) · [附录 C.7](https://arxiv.org/html/2505.05470v5#A3.SS7) · [不同步数的采样图](https://arxiv.org/html/2505.05470v5#A4.F19)
 
-1. 以当前策略作为本轮旧策略，在同一提示词下采样一组轨迹，保存每步的状态、动作和旧策略对数密度。
-2. 解码每个终点，给图像打分，在组内计算 $A_i$。将同一个 $A_i$ 配给这条轨迹的所有步。
-3. 在保存的状态和动作上重算当前策略的对数密度与参考模型的均值，最小化 $-\widehat J(\theta)$。梯度只更新当前模型，旧密度和优势在这批数据上固定。
-4. 用更新后的策略重新采样，开始下一轮。模型持续学习自己新生成的轨迹，这就是这里的 **online RL**。[论文式 (3)–(5)](2505.05470v5.pdf#page=4) · [单步 KL 的推导](2505.05470v5.pdf#page=5)
+用 GenEval 奖励训练时，带 KL 和去掉 KL 都达到了 **0.95** 的测试分数。但在 DrawBench 提示词上用 DeQA 衡量画质时，预训练模型为 **4.07**，带 KL 为 **4.01**，去掉 KL 降到 **2.77**。只看“数对了几个杯子”，会漏掉图像质量的变化。在偏好对齐任务中，作者还观察到去掉 KL 后，同一提示词换多个随机种子也容易得到近似的图。[论文表 2](https://arxiv.org/html/2505.05470v5#S5.T2) · [图 6](https://arxiv.org/html/2505.05470v5#S5.F6)
 
-用 GenEval 奖励训练时，带 KL 和去掉 KL 都达到了 **0.95** 的测试分数。但在 DrawBench 提示词上用 DeQA 衡量画质时，预训练模型为 **4.07**，带 KL 为 **4.01**，去掉 KL 降到 **2.77**。只看“数对了几个杯子”，会漏掉图像质量的变化。在偏好对齐任务中，作者还观察到去掉 KL 后，同一提示词换多个随机种子也容易得到近似的图。[论文表 2 与图 6](2505.05470v5.pdf#page=8)
-
-## 第七步　用短轨迹收集训练信号，用完整步数生成最终图像
-
-**目标**　在线训练每轮都要重新生成 $G$ 张图。怎样减少采样的耗时，同时让最终出图保有足够的去噪步数？
-
-**思路**　一张训练图即使杯沿略糊，评分器仍可能看清它画了四个杯子还是两个。只要缩短轨迹后，组内的奖励差异仍然有意义，策略就能从这些较便宜的样本中学习。训练得到的是按时间 $t$ 预测速度的网络，推理时可以在更细的时间网格上调用它。
-
-**怎么做**　论文的 SD3.5-M 实验用 **10 步 SDE** 从初始噪声一直走到图像终点，打分并更新策略。每个提示词取 $G=24$ 个候选。最终评估恢复为 **40 步**，附录 C.7 的出图使用 40 步 ODE。在关闭 KL 的步数消融中，从 40 步减到 10 步，三个任务达到相近最终奖励的训练加速均超过 4 倍。再减到 5 步，部分设置反而收敛得更慢。[论文第 5.3 节](2505.05470v5.pdf#page=8) · [附录 B.3](2505.05470v5.pdf#page=19) · [附录 C.7](https://arxiv.org/html/2505.05470v5#A3.SS7) · [不同步数的采样图](2505.05470v5.pdf#page=29)
-
-论文分别用三种奖励微调同一个 SD3.5-M 基座。下表列出三次独立训练各自的测试指标，Flow-GRPO 一列取带 KL 的结果。[论文表 2](2505.05470v5.pdf#page=8)
+论文分别用三种奖励微调同一个 SD3.5-M 基座。下表列出三次独立训练各自的测试指标，Flow-GRPO 一列取带 KL 的结果。[论文表 2](https://arxiv.org/html/2505.05470v5#S5.T2)
 
 | 训练任务 | 怎么给终点图像打分 | 基座 | Flow-GRPO |
 | --- | --- | ---: | ---: |
@@ -80,4 +102,4 @@ $\beta$ 决定偏离参考策略要付出多大代价。 $\beta=0$ 就对应下�
 
 ---
 
-[上一篇 · 从速度场到随机策略](02-stochastic-policy.md) ｜ [论文索引](../../../../README.md)
+[上一篇 · 去噪轨迹与 GRPO 损失](01-trajectories-and-rewards.md) ｜ [论文索引](../../../../README.md)
