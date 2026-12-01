@@ -8,9 +8,7 @@
 
 | 步骤 | 阅读笔记 | 核心问题 |
 | --- | --- | --- |
-| 1–2 | [奖励与样本分布](notes/diffusion-models/online-rl/diffusionnft/01-rewards-and-distributions.md) | 怎样把组内评分转成相对优势，再用软权重定义正、负分布？ |
-| 3–5 | [速度场与优化方向](notes/diffusion-models/online-rl/diffusionnft/02-velocity-fields.md) | 在什么假设下，靠近正分支和远离负分支会给出相同的速度更新方向？ |
-| 6–7 | [训练监督与模型更新](notes/diffusion-models/online-rl/diffusionnft/03-training-objective.md) | 怎样用单样本速度残差构造监督，并用更新后的旧模型采集下一轮数据？ |
+| 1–7 | [从终点奖励到速度场更新](notes/online-rl/algorithm/DiffusionNFT/README.md) | 怎样从组内奖励定义正、负分布，推导速度更新方向，再构造单样本回归监督？ |
 
 ### Flow-GRPO
 
@@ -18,5 +16,4 @@
 
 | 步骤 | 阅读笔记 | 核心问题 |
 | --- | --- | --- |
-| 1–3 | [去噪轨迹与 GRPO 损失](notes/diffusion-models/online-rl/FlowGRPO/01-trajectories-and-rewards.md) | 为什么要从 ODE 换成 SDE？怎样用终点优势、单步密度比和参考策略的 KL 算出 GRPO 损失？ |
-| 4 | [策略更新与少步采样](notes/diffusion-models/online-rl/FlowGRPO/03-policy-update-and-sampling.md) | 按伪代码走一轮训练，哪些量在采样时缓存，哪些量在更新时重算并求导？ |
+| 1–4 | [从终点奖励到策略更新](notes/online-rl/algorithm/FlowGRPO/README.md) | 为什么要从 ODE 换成 SDE？怎样从单步高斯写出 GRPO 损失，并在训练时逐步计算梯度？ |
