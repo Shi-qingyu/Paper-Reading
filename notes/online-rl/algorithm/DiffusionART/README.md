@@ -1,137 +1,192 @@
-# DiffusionART · 从终点奖励到速度更新
+# DiffusionART · 从终点分布推导去噪速度的更新
 
-**同一段视频做了几次编辑，评分器能告诉我们哪次改得更好。怎样把这个分数，变成某个去噪时刻上速度网络可以学习的向量？** DiffusionART 的做法是先在终点上求方向，再沿实际走过的 ODE 轨迹训练。下文用“删掉路边的车，保留行人和街景”作为例子。原论文在图像和视频生成上做了实验，H3Remover 随后把这个方法用于 MiniMax H3 视频编辑。[DiffusionART 论文网页版](https://arxiv.org/html/2610.12572v1) · [作者项目页](https://vanzll.github.io/diffusionart-project/)
+同一个提示词下，模型生成了几段视频。评分器知道哪段更好，却只在成片上给出一个标量。怎样据此决定，一个中间状态上的去噪速度应该往哪边改？DiffusionNFT 从已评分的成品重新加噪，构造速度回归目标。DiffusionART 则先问一个只靠成品就能回答的问题：**如果让高奖励成品稍微更常见，整组终点的均值会向哪里移动？** [原论文](https://arxiv.org/html/2610.12572v1) · [本地 PDF](2610.12572v1.pdf)
 
-DiffusionART 从 DiffusionNFT 的一个问题出发。给生成终点重新加噪后，拟合这些样本的理想速度可能与旧模型生成终点时实际使用的速度有差距。NFT 的更新会同时响应奖励和这份速度差。ART 直接以沿途的真实旧预测为基准，把整组估出的奖励方向加上去，所以能单独写出奖励带来的速度改变量。[论文对 DiffusionNFT 的分析](https://arxiv.org/html/2610.12572v1#S3.SS1)
+## 一、DiffusionNFT 的困境：实际预测与理想速度之间有偏差
 
-## 第一步　用当前模型生成一组候选，保存终点和沿途速度
+### 1. 同一状态上，模型预测的是哪个量，训练标签又来自哪里？
 
-**目标**　记录每个候选的终点评分，以及生成它时各个带噪状态上的速度预测。
-
-**思路**　固定条件 $c$。文生视频中它是提示词，视频编辑中它还包括原片和编辑指令。给同一条件换不同的初始噪声，即使用确定性 ODE 采样，也能得到不同的候选。
-
-**怎么做**　用本轮开始时的模型生成 $K$ 条轨迹。第 $i$ 条的终点 latent 记作 $x_0^{(i)}$，解码后交给评分器，得到标量 $R_i$。把终点 latent 和分数配对保存。对于准备训练的去噪步，还要保存状态 $s_t=(x_t,t,c)$ 和采样时网络给出的速度 $v_{\mathrm{old}}(s_t)$。**old 就是本轮采样时的当前模型。** 把它的预测缓存下来，两次更新期间就有一个固定的参照。下一轮再用更新后的模型生成新候选。[论文算法 1](https://arxiv.org/html/2610.12572v1#S4.SS3)
-
-**速度的符号约定。** 下文沿用 ART 论文， $t=1$ 是纯噪声， $t=0$ 是干净终点。以 Euler 步为例，令 $h=t-t_{\mathrm{next}}>0$，则 $x_{t_{\mathrm{next}}}=x_t+h\,v(s_t)$。因此这里的正速度指向去噪方向，对应线性插值的标签 $x_0-\epsilon$。若代码中的网络预测沿加噪方向的 $\epsilon-x_0$，后面回归目标的符号也要同步换向。[论文附录 C.2](https://arxiv.org/html/2610.12572v1#A3.SS2)
-
-## 第二步　从每个候选的标量奖励，算出全组共享的方向
-
-**目标**　找出终点 latent 往哪个方向变化时，组内奖励倾向于升高。
-
-**思路**　设想在旧模型的终点分布里，轻微提高高分样本的权重。加权后，平均终点往哪里移动？固定 $c$，把每个终点的权重乘以 $e^{\tau R}$。当 $\tau=0$ 时，所有样本保持原权重。将加权均值对权重参数求导，就得到最初的移动方向。
+固定提示词 $c$。旧模型先生成干净终点 $x_0$，评分器给出 $R(x_0,c)$。NFT 再独立抽取一份新噪声 $\epsilon$，构造带噪状态 $s_t=(x_t,t,c)$ 和单样本速度标签。沿用论文的去噪方向约定，
 
 ```math
-\begin{aligned}
-\mathbb E_{p_\tau}[x_0\mid c]
-&=\frac{\mathbb E_{\mathrm{old}}[x_0 e^{\tau R}\mid c]}
-        {\mathbb E_{\mathrm{old}}[e^{\tau R}\mid c]},\\
-\left.\frac{\mathrm d}{\mathrm d\tau}\mathbb E_{p_\tau}[x_0\mid c]\right|_{\tau=0}
-&=\mathbb E_{\mathrm{old}}[x_0 R\mid c]
-  -\mathbb E_{\mathrm{old}}[x_0\mid c]\,\mathbb E_{\mathrm{old}}[R\mid c].
-\end{aligned}
+x_t=(1-t)x_0+t\epsilon,\qquad u_t=x_0-\epsilon.
 ```
 
-右边就是奖励与终点 latent 的协方差。奖励是标量，latent 有 $D$ 个坐标，所以这个协方差本身是一个与 latent 同形状的**向量**。它为何能和速度联系起来？在线性 flow matching 中，给终点重新加一份独立噪声 $\epsilon$，去噪速度标签是 $u=x_0-\epsilon$。这份新噪声与终点奖励独立，因此固定 $c$ 时有 $\mathrm{Cov}(R,u\mid c)=\mathrm{Cov}(R,x_0\mid c)$。这个等式解释了**组平均**的速度方向。把它共享给同一条件的各个中间状态，是 ART 的训练设计。[论文第 4.1 节与引理 2](https://arxiv.org/html/2610.12572v1#S4.SS1)
-
-**怎么做**　用第一步得到的 $K$ 对终点和奖励估计协方差。用 $\bar R$ 和 $\bar x_0$ 分别表示奖励和终点的组内均值。
+固定 $s_t$ 时，可能有许多对 $(x_0,\epsilon)$ 经过同一个 $x_t$。平方损失下的理想预测是这些标签的条件期望。训练网络在同一状态上的实际输出记作 $v_{\rm old}$。两者之差是论文分析的起点：
 
 ```math
-\begin{aligned}
-C(c)&=\frac{1}{K}\sum_{i=1}^K (R_i-\bar R)(x_0^{(i)}-\bar x_0),\\
-G(c)&=\frac{C(c)}{\mathrm{RMS}(C(c))},
-\qquad \mathrm{RMS}(C)=\sqrt{\frac{1}{D}\sum_{j=1}^{D} C_j^2}.
-\end{aligned}
-```
-
-先在候选之间求和，再沿 latent 坐标计算 RMS。这样把所有奖励从百分制换成十分制， $G(c)$ 的方向和大小都不变。若 $C(c)=0$，取 $G(c)=0$，本组这一轮没有奖励指引。[论文式 (5)](https://arxiv.org/html/2610.12572v1#S4.SS1)
-
-**只比较两个编辑结果也能算。** 假设 A 删车后保住了行人，B 连行人也抹掉了。将 A、B 的偏好标签分别记成 1、0。代入上式， $C(c)=(x_0^A-x_0^B)/4$。归一化后，方向就是从 B 的终点指向 A 的终点。平局给两个候选各 0.5，方向为零。这个差向量也包含两次采样间偶然的差异，因此一次胜负给出的是一组样本的估计。[论文第 4.4 节与成对偏好推导](https://arxiv.org/html/2610.12572v1#A3.SS3)
-
-## 第三步　把方向加到沿途的旧速度上，两次更新共用同一目标
-
-**目标**　给每个已采状态一个可以直接回归的标签，并控制当前速度偏离旧速度的幅度。
-
-**思路**　同一条件下，所有候选、所有选中的时刻都共享 $G(c)$。每个状态还有自己的旧速度。对某条轨迹中的某一步，回归标签和损失分别为
-
-```math
-v_{\mathrm{tgt}}(s_t)=v_{\mathrm{old}}(s_t)+G(c),
+\mu(s_t)=\underbrace{\mathbb E_{\rm old}[u_t\mid s_t]}_{v_{\rm fwd}^{\rm old}(s_t)},
 \qquad
-L(s_t)=\frac{w(s_t)}{D}
-       \bigl\|v_\theta(s_t)-v_{\mathrm{tgt}}(s_t)\bigr\|^2 .
+v_{\rm old}(s_t)=v_{\rm rvs}^{\rm old}(s_t)=v_{\theta_{\rm old}}(s_t),
+\qquad
+e(s_t)=\mu(s_t)-v_{\rm old}(s_t).
 ```
 
-所以低分候选经过的状态也会向同一个组方向学习。高低分的符号已经体现在第二步的协方差里，到这一步无需再乘一次单样本优势。上式使用去噪速度。作者代码回归沿加噪方向的原始网络输出时，对应的标签写成 `old - displacement`。[论文第 4.1–4.2 节](https://arxiv.org/html/2610.12572v1#S4.SS1) · [作者的速度回归实现](https://github.com/vanzll/DiffusionART/blob/main/src/visual_rl/algorithms/art.py#L59-L94)
+*fwd* 指用旧终点**正向加噪**来构造期望，两个速度都按去噪方向来比较。即使原模型训练时也拟合 $x_0-\epsilon$，这里的期望来自**它自己生成的终点分布**，实际预测未必等于这个理想值。冻结模型会固定 $e$，但无法保证 $e=0$。真正的问题是：**这个偏差会怎样进入本应提高奖励的更新？** [论文 §3.1](https://arxiv.org/html/2610.12572v1#S3.SS1)
 
-**怎么做**　先用完整候选组算好 $G(c)$，再把本轮轨迹均分为两个互不重叠的小批次。第一批走一次优化器，第二批用新权重再走一次优化器。两批都用采样时冻结的旧预测。令 $d(s_t)=v_\theta(s_t)-v_{\mathrm{old}}(s_t)$，对当前速度取负梯度可得
+### 2. 正、负分支的奖励方向相同，偏差却只能部分抵消
+
+把终点奖励处理成权重 $r\in[0,1]$。NFT 用 $r$ 给旧分布加权得到 $p_+$，用 $1-r$ 加权得到 $p_-$。固定 $s_t$，以下期望均以该状态为条件。记 $q=\mathbb E[r]$，并假设 $0<q<1$。两个分布诱导的理想速度就是加权平均：
 
 ```math
--\nabla_{v_\theta} L(s_t)=\frac{2w(s_t)}{D}\bigl[G(c)-d(s_t)\bigr].
+v_{\rm fwd}^{+}=\frac{\mathbb E[ru_t]}{q},
+\qquad
+v_{\rm fwd}^{-}=\frac{\mathbb E[(1-r)u_t]}{1-q}.
 ```
 
-- **第一次更新**前，当前参数就是采样参数， $d=0$。使损失下降的速度改变量指向 $G(c)$。
-- **第二次更新**前，第一批已经改变了共享网络的参数，第二批的预测也可能发生漂移。此时方向为 $G(c)-d$。举例说，在 $G$ 方向上已走了目标位移的八成，这一方向只剩两成需要拟合。若每次更新都用最新预测重建标签，这个回拉项就会消失。[论文式 (6)](https://arxiv.org/html/2610.12572v1#S4.SS2)
-
-**哪些状态还要屏蔽？** 默认权重 $w=t$，越接近纯噪声端，权重越大。作者又用同一状态下当前速度与旧速度各自诱导的**参考高斯**衡量漂移。设两个参考单步均值为 $\mu_\theta,\mu_{\mathrm{old}}$，共同协方差为 $\sigma_{\mathrm{ref}}^2 I$，每坐标平均 KL 为
+把分母乘回来，**朝高分均值靠近**与**沿远离低分均值的方向移动**，会得到同一个向量。这就是 Lemma 1：
 
 ```math
-m(s_t)=\frac{\|\mu_\theta-\mu_{\mathrm{old}}\|^2}{2D\sigma_{\mathrm{ref}}^2}.
+q(v_{\rm fwd}^{+}-\mu)
+=(1-q)(\mu-v_{\rm fwd}^{-})
+=\mathbb E[ru_t]-q\mu
+=\underbrace{\operatorname{Cov}(r,u_t\mid s_t)}_{g(s_t)}.
 ```
 
-当 $m\geq\delta$ **并且** $\langle d,G-d\rangle>0$ 时，将该状态的 $w$ 设为零。前一项说明已偏离较远，后一项说明再更新会向外走得更远。朝回走的更新仍保留。论文取 $\delta=10^{-5}$，每次更新前重算权重，反传时将它视为常量。真实轨迹始终由 ODE 产生，参考高斯只用来计算这个距离。[论文式 (7)–(8)](https://arxiv.org/html/2610.12572v1#S4.SS3) · [参考高斯的参数](https://arxiv.org/html/2610.12572v1#A3.SS2)
+如果模型从理想速度 $\mu$ 出发，单用任一分支就能得到正确的奖励方向 $g$。实际起点却是 $v_{\rm old}$。要看出差别，直接把 $v_{\rm old}=\mu-e$ 代入两支的更新方向：
 
-## 第四步　对照伪代码看一轮训练
+```math
+\begin{aligned}
+\mathcal F_+ &=q(v_{\rm fwd}^{+}-v_{\rm old})=g+qe,\\
+\mathcal F_- &=(1-q)(v_{\rm old}-v_{\rm fwd}^{-})=g-(1-q)e,\\
+\mathcal F_{\rm NFT} &=\mathcal F_++\mathcal F_-=\boxed{2g+(2q-1)e}.
+\end{aligned}
+```
 
-下面的 `denoising_velocity` 按论文的去噪方向返回速度。每条轨迹保存干净终点，以及被选为训练时刻的状态、下一时刻和旧速度。终点用于算组方向，回放时重新送进网络的是已采过的 $x_t$。
+Proposition 1 的 $\mathcal F$ 是**起点处对速度输出求得的负梯度**，已按常数缩放并对样本取条件平均。两支的奖励作用同向相加，沿 $e$ 的作用方向相反。若当前状态 $q=0.7$，联合更新仍会留下 $0.4e$。按提示词把奖励居中，并不能让每个中间状态都恰好有 $q=0.5$。这解释了图 2(a) 的现象：在作者的消融中，单用任一分支都会崩溃，合用后才开始有效学习，但模型仍会收到一部分与提高奖励无关的更新。[Lemma 1、Proposition 1 与图 2](https://arxiv.org/html/2610.12572v1#S3.SS1)
+
+### 3. EMA 提供回拉，但回拉强度仍需按任务调节
+
+NFT 的单样本速度目标是 $v_{\rm tgt}=v_{\rm old}+(2r-1)(u_t-v_{\rm old})/\beta$，其中 $\beta>0$。令 $h=u_t-v_{\rm old}$，再令 $d=v_\theta-v_{\rm old}$ 表示当前预测已经偏离旧预测多远。展开回归损失，便能看到 Proposition 2 中的回拉项来自哪里：
+
+```math
+\begin{aligned}
+\ell_{\rm NFT}
+&=\beta^2\left\|d-\frac{2r-1}{\beta}h\right\|^2+\mathrm{const}\\
+&=-2\beta(2r-1)\langle d,h\rangle+\beta^2\|d\|^2+\mathrm{const},\\
+-\nabla_{v_\theta}\ell_{\rm NFT}
+&=2\beta(2r-1)h-2\beta^2d .
+\end{aligned}
+```
+
+最后一项把当前预测往旧预测拉回，论文称为 *restoration*。注意两个差值：$e$ 衡量**旧预测和理想期望的差距**，会干扰奖励方向；$d$ 衡量**本次训练相对旧预测走了多远**，决定回拉。在纯 on-policy、每批一次更新的设置下，每步开始时 $d=0$，奖励项仍有梯度，回拉却为零。图 3(a) 中，即使合用正负分支，训练后期仍然崩溃。[Proposition 2 与图 3(a)](https://arxiv.org/html/2610.12572v1#S3.SS2)
+
+EMA 用 $\theta_{\rm old}\leftarrow\eta\theta_{\rm old}+(1-\eta)\theta$ 维护一个跟随较慢的旧模型，让损失可以向滞后的预测回拉。图 3(b) 保留 EMA 采样，只移除损失里的旧预测参照，训练仍然崩溃。反过来，作者关闭 EMA，把同一批数据拆开连续更新两次，第二次仍用原参照，这时 $d$ 可以非零；模型在观察期内稳住了，但作者报告 NFT 的训练慢了 15.2 倍。图 3(c) 显示，在该实验里，各样本的奖励梯度在参数空间互相抵消，回拉反而占了上风。[图 3(b–d)](https://arxiv.org/html/2610.12572v1#S3.SS2)
+
+因此 ART 需要同时回答两个问题。**第一，能否直接估出奖励方向，让 $e$ 从一开始就不进入目标？第二，能否保留回拉，又不用针对每个任务调节 EMA 的滞后？** 数学上能从损失推出回拉机制，合适的 $\eta$ 却是实验结果。例如 NFT 在 OCR 上把保留率上限从默认的 0.5 调到 0.999。[论文 §3.2](https://arxiv.org/html/2610.12572v1#S3.SS2)
+
+## 二、DiffusionART 的改进：从奖励加权的终点分布构造训练目标
+
+### 1. 构造 $p_\tau$，把“偏向高分”变成一个能求导的问题
+
+NFT 已经有偏向高分的 $p_+$。ART 更巧妙的一步是引入**连续的加权强度** $\tau$。固定提示词 $c$，从本轮模型实际生成的终点分布 $p_{\rm old}$ 出发，定义
+
+```math
+p_\tau(x_0\mid c)
+=\frac{e^{\tau R(x_0,c)}p_{\rm old}(x_0\mid c)}
+       {\mathbb E_{\rm old}[e^{\tau R}\mid c]}.
+```
+
+当 $\tau=0$，恰好回到当前分布。若候选 A 比 B 得分高，那么相对于 $\tau=0$，A 对 B 的概率比会乘上 $e^{\tau(R_A-R_B)}$。这样，“让好样本更常出现”就有了明确含义，还可以问一个更容易估计的问题：**从零开始轻轻增加 $\tau$，终点均值的第一个变化是什么？**
+
+令 $M(\tau)=\mathbb E_{p_\tau}[x_0\mid c]$，以下用 $\mathbb E_0$ 简写当前终点分布下给定 $c$ 的期望。对分子和归一化分母一起求导，就是 Lemma 2：
+
+```math
+\begin{aligned}
+M(\tau)&=\frac{\mathbb E_0[x_0e^{\tau R}]}{\mathbb E_0[e^{\tau R}]},\\
+M'(0)&=\mathbb E_0[x_0R]-\mathbb E_0[x_0]\,\mathbb E_0[R]
+      =\boxed{\operatorname{Cov}_{p_{\rm old}}(R,x_0\mid c)}.
+\end{aligned}
+```
+
+分子求导得到 $\mathbb E_0[x_0R]$，分母求导扣掉 $\mathbb E_0[x_0]\mathbb E_0[R]$。因此，**只用已有终点及其黑盒评分，就能估计一个偏向高分的终点位移方向**。无需从新分布采样、选择一个有限的 $\tau$，也无需对评分器求梯度。这是 $p_\tau$ 的构造对训练最有价值的地方。[Lemma 2、式 (5) 与证明](https://arxiv.org/html/2610.12572v1#S4.SS1)
+
+### 2. 从终点均值的导数，到可以优化的速度损失
+
+先用同一提示词的 $K$ 个终点估计这个导数。$\bar R$ 和 $\bar x_0$ 分别是整组奖励和终点的均值。ART 用每个候选的中心化奖励乘它的中心化 latent，再用 latent 所有坐标的均方根统一尺度：
+
+```math
+C(c)=\frac1K\sum_{i=1}^{K}(R_i-\bar R)(x_0^{(i)}-\bar x_0),
+\qquad
+G(c)=\frac{C(c)}{\operatorname{RMS}(C(c))}.
+```
+
+奖励是标量，因此每个坐标 $C_j$ 都是奖励与第 $j$ 个 latent 分量的协方差，$G$ 与单个 latent 同形状。只有两个候选时尤其直观：若 A 胜过 B，则 $C=(R_A-R_B)(x_0^A-x_0^B)/4$，方向从 B 指向 A。若所有分数相同，则 $C=0$，本组没有奖励方向。[论文 §4.1 与 §4.4](https://arxiv.org/html/2610.12572v1#S4.SS1)
+
+**从终点到速度，还要作一个设计选择。** Lemma 2 只刻画终点均值的局部变化。在线性 flow matching 中，去噪标签 $u_t=x_0-\epsilon$，重新加噪的 $\epsilon$ 独立于终点及其奖励，所以 $\operatorname{Cov}(R,u_t\mid c)=\operatorname{Cov}(R,x_0\mid c)$。这给出了**提示词层面**的速度方向。固定到某个中间状态 $s_t$ 之后，条件协方差可能不同。ART 选择把同一个 $G(c)$ 共享给该提示词的各个采样状态，并让每个状态从自己真实使用过的速度 $v^{(0)}(s_t)$ 出发。[论文 §4.1](https://arxiv.org/html/2610.12572v1#S4.SS1)
+
+这样就能写出训练目标了。希望网络学到的**速度改变量**为 $v_\theta(s_t)-v^{(0)}(s_t)\approx G(c)$。把两侧的差做平方回归，得到冻结标签和加权目标：
+
+```math
+\begin{aligned}
+v_{\rm tgt}^{\rm ART}(s_t)&=v^{(0)}(s_t)+G(c),\\
+\mathcal L_{\rm ART}(\theta)
+&=\mathbb E_{\text{rollout states}}\!\left[
+  \frac{w(s_t)}D\left\|v_\theta(s_t)-v_{\rm tgt}^{\rm ART}(s_t)\right\|^2
+  \right].
+\end{aligned}
+```
+
+$D$ 是单个速度向量的坐标数，$w$ 是下文定义的状态权重。在本轮起点，目标减当前预测恰好等于 $G(c)$。**这里既达成了“让更新指向高分”的目的，又绕开了 NFT 的 $e$**，因为标签的基准就是缓存的实际旧速度。共享速度改变量也不等于每步都把样本平移一次 $G$：Euler 步长为 $h$ 时，直接贡献的位移只有 $hG$，后续还要在移动后的新状态上重新预测。[论文 §4.1–4.2](https://arxiv.org/html/2610.12572v1#S4.SS2)
+
+### 3. 实现时，先在完整候选组上聚合，再拆训练批次
+
+用本轮开始时的模型 $\theta^{(0)}$ 为每个提示词跑 $K$ 条 ODE 轨迹。每条保存终点、评分，以及选中时刻的 $(s_t,v^{(0)}(s_t))$。终点用于估方向，沿途缓存用于构造速度损失。下面是单个提示词的张量计算，第一维是候选维：
 
 ```python
-for conditions in condition_batches:
-    batch = []
-    with no_grad():
-        for c in conditions:
-            # 同一条件、独立初始噪声。采到终点，缓存选中时刻的旧预测。
-            paths = [ode_rollout(model, c, cache_steps=train_steps) for _ in range(K)]
-            x0 = stack([p.endpoint_latent for p in paths])
-            R = tensor([reward(c, decode(x)) for x in x0])
-            # 奖励沿候选维中心化，每个标量乘一个同组的中心化 latent。
-            centered_R = R - R.mean()
-            centered_x = x0 - x0.mean(dim=0)
-            cov = stack([r * x for r, x in zip(centered_R, centered_x)]).mean(dim=0)
-            scale = rms(cov)
-            G = cov / scale if scale > 0 else zeros_like(cov)
-            batch.extend((path, G) for path in paths)
-
-    for half in split_into_two_disjoint_halves(batch):
-        optimizer.zero_grad()
-        n = sum(len(path.cached_steps) for path, G in half)
-        for path, G in half:
-            for s, t_next, v_old in path.cached_steps:
-                v = denoising_velocity(model, s)       # 当前参数在旧状态上重新前向
-                target = v_old + G                    # 两项均来自本轮冻结的缓存
-                with no_grad():
-                    d = v - v_old
-                    m = reference_gaussian_kl_per_coord(s, t_next, v, v_old)
-                    outward = dot_flat(d, G - d) > 0
-                    w = 0.0 if m >= delta and outward else s.t
-                (w * mse_over_coordinates(v, target) / n).backward()
-        optimizer.step()                              # 每个半批一次，共两次
+# endpoints: [K, ...]；rewards: [K]。每个候选可以是整段视频的 latent。
+with torch.no_grad():
+    x = endpoints.float()
+    r = rewards.float()
+    centered_r = (r - r.mean()).reshape((len(r),) + (1,) * (x.ndim - 1))
+    cov = (centered_r * (x - x.mean(dim=0))).mean(dim=0)
+    direction = cov / cov.square().mean().sqrt().clamp_min(1e-8)
 ```
 
-**每条视频要算几次 loss？** 设每条轨迹有 $T$ 次去噪前向，选其中 $M$ 个时刻训练。按一次遍历计，每条轨迹先做 $T$ 个无梯度采样步，再贡献 $M$ 个状态的回归损失。两次优化器更新分别消费不同的轨迹，每条轨迹只属于一批。若每批把多个状态一起送入网络，前向调用次数会改变，参与训练的状态数仍是每条 $M$ 个。[论文算法 1](https://arxiv.org/html/2610.12572v1#S4.SS3)
+同一组中，高分和低分轨迹都使用同一个 $G(c)$。每个训练状态的 $v^{(0)}$、$G(c)$ 都在 rollout 后冻结，反传只更新当前预测 $v_\theta$。先用全组算 $G$，再把轨迹拆成两个等大的、不重叠的 minibatch。两批各自在自己的状态上回归预先确定的标签。以上沿用论文的去噪符号；作者代码的速度分支预测加噪方向，因此对应标签写作 `old - displacement`。[算法 1](https://arxiv.org/html/2610.12572v1#S4.SS3) · [作者的速度回归实现](https://github.com/vanzll/DiffusionART/blob/main/src/visual_rl/algorithms/art.py#L59-L94)
 
-## 在 MiniMax H3 上怎样用于视频编辑？
+### 4. 两次顺序更新怎样替代 EMA 回拉？
 
-H3Remover 在 **MiniMax H3 Base Ref2VA** 上做物体删除。此时 $c$ 具体是**原视频、把目标遮罩高亮的视频、删除指令**。对同一个 $c$ 生成 4 个编辑候选，编辑后的干净视频 latent 就是 $x_0^{(i)}$。训练只需要源片和目标标注，评分时无需一条已经把物体删干净的标准答案。[H3Remover 方法](https://arxiv.org/html/2611.24633#S3)
+记 $d(s_t)=v_\theta(s_t)-v^{(0)}(s_t)$。固定当前步的权重 $w$，上面的损失对单个状态的速度输出给出负梯度 $\tfrac{2w}{D}[G(c)-d(s_t)]$。两次更新的区别只在于，前向计算时模型已经走到了哪里：
 
-**以删车为例， $R_i$ 奖励什么？** 目标区的深度变化用来判断车后方的景物是否露出。背景的相对深度顺序用来检查街景几何是否保住。保护区域内的 RGB 变化用来检查是否误改了行人等无关内容，阴影和反射区域允许随车一起改变。最后用 HPSv3 补充感知质量评分。所有候选共用从源片确定的评分区域，所以几个分数可以在相同条件下比较。这个奖励没有显式的时序项，时序连贯性依赖基座先验和逐帧约束。[奖励设计与局限](https://arxiv.org/html/2611.24633#S3.SS5)
-
-**一轮采样和更新要算多少步？** H3Remover 的公开配置每轮用 8 条源片，每条生成 4 个候选，共 32 条轨迹。每条轨迹的时间网格有 **10 个点，对应 9 次去噪前向**。训练从中选 **4 个时刻**回放，只在生成的视频 token 上计算 loss。32 条轨迹分为两个各含 16 条的半批，先后更新 rank-16 LoRA。因此每轮共训练 $32\times4=128$ 个轨迹状态，优化器走 2 步。这个数字来自物体删除的 Ref2VA 配置。[H3Remover 训练配置](https://github.com/chenkangjie1123/H3Remover/blob/main/docs/training.md#full-recipe) · [回放与更新代码](https://github.com/chenkangjie1123/H3Remover/blob/main/pipeline/training/__main__.py)
-
-## 和前两篇笔记对照
-
-| 方法 | 终点反馈怎么进入更新 | 网络在哪些状态上训练 |
+| 优化器步 | 前向与反传 | 该状态的下降方向（略去正系数） |
 | --- | --- | --- |
-| [Flow-GRPO](../FlowGRPO/README.md) | 每条轨迹的组内优势乘到已采动作的新旧密度比上 | SDE 去噪轨迹中选中的实际转移 |
-| [DiffusionNFT](../DiffusionNFT/README.md) | 相对奖励决定同一终点在正、负速度回归分支中的权重 | 对干净终点重新加噪构造的状态 |
-| DiffusionART | 一组终点与奖励先聚成向量 $G(c)$，再用旧速度加这个方向作为冻结标签 | ODE 去噪轨迹中选中的实际状态 |
+| 第一批 | 用采样参数 $\theta^{(0)}$ 前向，更新到 $\theta^{(1)}$ | 起点 $d=0$，方向为 $G(c)$。 |
+| 第二批 | 用 $\theta^{(1)}$ 在第二批自己的状态上前向，目标仍用采样时的缓存，更新到 $\theta^{(2)}$ | 方向为 $G(c)-d$，其中 $-d$ 把已发生的偏移拉回。 |
 
-原论文的 HunyuanVideo-13B 成对偏好实验给出了组大小与成本的对照。训练同样 400 次更新， $K=2$ 用 260.8 GPU 小时，评估视觉质量分为 12.235。用 $K=8$ 时耗费 883.3 GPU 小时，得分为 12.092。这说明在这组文生视频实验中，一对胜负样本已经能给出有用的方向。[DiffusionART 论文表 1](https://arxiv.org/html/2610.12572v1#S5.SS2)
+第二批某个状态若已经走了 $0.8G$，还剩 $0.2G$ 需要学；若已走了 $1.2G$，就朝回修正 $0.2G$。回拉量由**本轮第一步在这个状态上造成的实际偏移**决定，由此省去跨轮维护 EMA、再为不同任务调 $\eta$ 的步骤。下一轮用 $\theta^{(2)}$ 采样并刷新参照。这个机制与组内共享的奖励方向配合使用：图 6(b) 中，只做一次更新的 ART 初期学得快，随后表现恶化，两次更新的版本更稳定。[论文 §4.2](https://arxiv.org/html/2610.12572v1#S4.SS2) · [图 6(b)](https://arxiv.org/html/2610.12572v1#S5.SS1)
+
+### 5. 信赖域掩码约束哪些更新？
+
+即使有回拉，第二步的 $G-d$ 仍可能把一个已经偏得很远的状态继续向外推。ART 检查两件事。第一，当前策略与旧策略的单步转移差异有多大？真实 rollout 使用确定性 ODE，作者为新旧速度各构造一个同方差的参考高斯转移，用每坐标平均 KL 得到 $m(s_t)=\|\mu_\theta-\mu_0\|^2/(2D\sigma_{\rm ref}^2)$，其中 $\mu_\theta,\mu_0$ 是两个参考转移的均值。第二，再走一步是否会增大偏移？沿 $G-d$ 移动时，$\|d\|^2/2$ 的方向导数正好是 $\langle d,G-d\rangle$。由此得到损失权重：
+
+```math
+w(s_t)=
+\begin{cases}
+0, & m(s_t)\ge\delta\ \text{且}\ \langle d,G(c)-d\rangle>0,\\
+t, & \text{其他情况}.
+\end{cases}
+```
+
+论文取 $\delta=10^{-5}$。若漂移超阈值且更新还要向外走，就跳过**该状态的整个损失**；即使已经超阈值，向内修正的更新仍保留。回到上例，假设 KL 都已超阈值：$d=0.8G$ 时还想向外走 $0.2G$，应屏蔽；$d=1.2G$ 时准备向内走 $0.2G$，应保留。图 8 在相同的两步训练上移除掩码作对照，观察到无掩码版本的奖励中途出现回落。[论文 §4.3，式 (7)–(8)](https://arxiv.org/html/2610.12572v1#S4.SS3) · [视频实验图 8](https://arxiv.org/html/2610.12572v1#S5.SS2)
+
+把两次更新和约束放进同一个循环，就能看清楚哪些量会刷新。下面沿用去噪速度的符号，假定每个 minibatch 已将选中的轨迹状态排在第 0 维，且每个状态都带着所属提示词的 $G(c)$：
+
+```python
+for batch in (first_half, second_half):
+    v = model(batch.x_t, batch.t, batch.condition)
+    target = (batch.v_old + batch.direction).detach()
+    with torch.no_grad():
+        drift = v.detach() - batch.v_old
+        descent = batch.direction - drift
+        outward = (drift * descent).flatten(1).sum(1) > 0
+        kl = reference_kl_per_coordinate(batch, v.detach(), batch.v_old)
+        weight = batch.t * ~((kl >= threshold) & outward)
+    error = (v - target).square().flatten(1).mean(1)
+    loss = (weight * error).mean()
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+```
+
+第一批执行完最后一行，第二批才调用模型。此时当前预测、偏移和掩码都会刷新，两批共用的采样参照与组方向保持冻结；两个优化器步完成后才生成下一批轨迹。[论文算法 1](https://arxiv.org/html/2610.12572v1#S4.SS3)
